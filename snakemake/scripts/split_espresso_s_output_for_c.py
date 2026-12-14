@@ -1,7 +1,9 @@
 import argparse
 import os
 import os.path
+import pickle
 import shutil
+import time
 
 OTHER_CHR_NAME = 'other'
 
@@ -29,6 +31,10 @@ def parse_args():
     parser.add_argument('--genome-fasta',
                         required=True,
                         help='the .fa file to use as input to ESPRESSO')
+    parser.add_argument(
+        '--max-minutes',
+        type=int,
+        help='If given, write a checkpoint file and exit after --max-minutes')
 
     return parser.parse_args()
 
@@ -66,20 +72,56 @@ def add_new_samples_entries(new_c_dir_i, samples, new_samples_handle):
 def split_files_to_new_c_dirs(sample_by_c_dir, new_base_dir, new_samples_path,
                               target_reads_per_c, num_threads_per_c,
                               chr_groups, fasta_dir, fasta_index, genome_fasta,
-                              sorted_copy_dir, indices_by_path):
-    new_c_dir_details = {'all_dirs': list(), 'partial_dirs': list()}
-    target_per_thread = target_reads_per_c // num_threads_per_c
-    orig_sj_group_path = sj_group_all_from_work_dir(sorted_copy_dir)
-    sj_group_index = indices_by_path[orig_sj_group_path]
-    read_count_details = get_read_counts_by_chr_by_group(
-        sample_by_c_dir, sorted_copy_dir, indices_by_path)
-    read_counts_by_chr_by_group = (
-        read_count_details['read_counts_by_chr_by_group'])
-    c_dirs_by_group = read_count_details['c_dirs_by_group']
-    sorted_chrs, sorted_groups_by_chr = sort_chrs_and_groups(
-        read_counts_by_chr_by_group)
+                              sorted_copy_dir, indices_by_path, checkpoint,
+                              end_time):
+    if checkpoint['was_loaded']:
+        start_chr_name = checkpoint['start_chr_name']
+        start_group = checkpoint['start_group']
+        c_dirs_by_group = checkpoint['c_dirs_by_group']
+        new_c_dir_details = checkpoint['new_c_dir_details']
+        orig_sj_group_path = checkpoint['orig_sj_group_path']
+        sj_group_index = checkpoint['sj_group_index']
+        sorted_chrs = checkpoint['sorted_chrs']
+        sorted_groups_by_chr = checkpoint['sorted_groups_by_chr']
+        target_per_thread = checkpoint['target_per_thread']
+    else:
+        start_chr_name = None
+        start_group = None
+        new_c_dir_details = {'all_dirs': list(), 'partial_dirs': list()}
+        target_per_thread = target_reads_per_c // num_threads_per_c
+        orig_sj_group_path = sj_group_all_from_work_dir(sorted_copy_dir)
+        sj_group_index = indices_by_path[orig_sj_group_path]
+        read_count_details = get_read_counts_by_chr_by_group(
+            sample_by_c_dir, sorted_copy_dir, indices_by_path)
+        read_counts_by_chr_by_group = (
+            read_count_details['read_counts_by_chr_by_group'])
+        c_dirs_by_group = read_count_details['c_dirs_by_group']
+        sorted_chrs, sorted_groups_by_chr = sort_chrs_and_groups(
+            read_counts_by_chr_by_group)
+
     for chr_name in sorted_chrs:
+        if (start_chr_name is not None) and (chr_name != start_chr_name):
+            continue
+
+        start_chr_name = None
         for group in sorted_groups_by_chr[chr_name]:
+            if (start_group is not None) and (group != start_group):
+                continue
+
+            start_group = None
+            if is_over_time_limit(end_time):
+                start_chr_name = chr_name
+                start_group = group
+                write_checkpoint(chr_groups, fasta_dir, fasta_index,
+                                 indices_by_path, new_samples_path,
+                                 sample_by_c_dir, sorted_copy_dir,
+                                 start_chr_name, start_group, c_dirs_by_group,
+                                 new_c_dir_details, orig_sj_group_path,
+                                 sj_group_index, sorted_chrs,
+                                 sorted_groups_by_chr, target_per_thread,
+                                 checkpoint['path'])
+                return None
+
             c_dirs = c_dirs_by_group[group]
             split_files_to_new_c_dirs_for_group(
                 chr_name, group, c_dirs, new_base_dir, target_reads_per_c,
@@ -585,37 +627,136 @@ def create_output_dir(dir_path):
 
 def split_espresso_s_output_for_c(orig_work_dir, new_base_dir,
                                   target_reads_per_c, num_threads_per_c,
-                                  genome_fasta):
-    create_output_dir(new_base_dir)
-    chr_groups = get_chr_groups_from_s_output(orig_work_dir)
-    fasta_dir = os.path.join(new_base_dir, 'fastas')
-    os.makedirs(fasta_dir)
-    fasta_index = index_fasta(genome_fasta)
+                                  genome_fasta, max_minutes):
+    end_time = get_end_time(max_minutes)
+    checkpoint_path = os.path.join(new_base_dir, 'checkpoint')
+    checkpoint = load_checkpoint(checkpoint_path)
+    if checkpoint['was_loaded']:
+        chr_groups = checkpoint['chr_groups']
+        fasta_dir = checkpoint['fasta_dir']
+        fasta_index = checkpoint['fasta_index']
+        indices_by_path = checkpoint['indices_by_path']
+        new_samples_path = checkpoint['new_samples_path']
+        sample_by_c_dir = checkpoint['sample_by_c_dir']
+        sorted_copy_dir = checkpoint['sorted_copy_dir']
+    else:
+        create_output_dir(new_base_dir)
+        chr_groups = get_chr_groups_from_s_output(orig_work_dir)
+        fasta_dir = os.path.join(new_base_dir, 'fastas')
+        os.makedirs(fasta_dir)
+        fasta_index = index_fasta(genome_fasta)
 
-    copied_details = copy_sort_and_index_some_orig_files(
-        orig_work_dir, new_base_dir)
-    sorted_copy_dir = copied_details['directory']
-    indices_by_path = copied_details['indices_by_path']
+        copied_details = copy_sort_and_index_some_orig_files(
+            orig_work_dir, new_base_dir)
+        sorted_copy_dir = copied_details['directory']
+        indices_by_path = copied_details['indices_by_path']
 
-    orig_samples_path = os.path.join(orig_work_dir, 'samples.tsv.updated')
-    new_samples_path = os.path.join(new_base_dir, 'samples.tsv.updated')
-    sample_by_c_dir = parse_orig_samples(orig_samples_path)
-    temp_bam_to_sam_dir = os.path.join(sorted_copy_dir, 'temp_bam_to_sam')
-    os.makedirs(temp_bam_to_sam_dir)
+        orig_samples_path = os.path.join(orig_work_dir, 'samples.tsv.updated')
+        new_samples_path = os.path.join(new_base_dir, 'samples.tsv.updated')
+        sample_by_c_dir = parse_orig_samples(orig_samples_path)
+        temp_bam_to_sam_dir = os.path.join(sorted_copy_dir, 'temp_bam_to_sam')
+        os.makedirs(temp_bam_to_sam_dir)
 
     new_c_sub_dirs = split_files_to_new_c_dirs(
         sample_by_c_dir, new_base_dir, new_samples_path, target_reads_per_c,
         num_threads_per_c, chr_groups, fasta_dir, fasta_index, genome_fasta,
-        sorted_copy_dir, indices_by_path)
+        sorted_copy_dir, indices_by_path, checkpoint, end_time)
+    if new_c_sub_dirs is None:
+        # wrote checkpoint due to end_time
+        return
+
     copy_sj_list_lines(new_c_sub_dirs, orig_work_dir, sample_by_c_dir)
     shutil.rmtree(sorted_copy_dir)
+
+
+def write_checkpoint(chr_groups, fasta_dir, fasta_index, indices_by_path,
+                     new_samples_path, sample_by_c_dir, sorted_copy_dir,
+                     start_chr_name, start_group, c_dirs_by_group,
+                     new_c_dir_details, orig_sj_group_path, sj_group_index,
+                     sorted_chrs, sorted_groups_by_chr, target_per_thread,
+                     checkpoint_path):
+    to_write = {
+        'chr_groups': chr_groups,
+        'fasta_dir': fasta_dir,
+        'fasta_index': fasta_index,
+        'indices_by_path': indices_by_path,
+        'new_samples_path': new_samples_path,
+        'sample_by_c_dir': sample_by_c_dir,
+        'sorted_copy_dir': sorted_copy_dir,
+        'start_chr_name': start_chr_name,
+        'start_group': start_group,
+        'c_dirs_by_group': c_dirs_by_group,
+        'new_c_dir_details': new_c_dir_details,
+        'orig_sj_group_path': orig_sj_group_path,
+        'sj_group_index': sj_group_index,
+        'sorted_chrs': sorted_chrs,
+        'sorted_groups_by_chr': sorted_groups_by_chr,
+        'target_per_thread': target_per_thread,
+    }
+    with open(checkpoint_path, 'wb') as handle:
+        pickle.dump(to_write, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+    print('Wrote checkpoint to {}'.format(checkpoint_path), flush=True)
+
+
+def load_checkpoint(checkpoint_path):
+    if not os.path.exists(checkpoint_path):
+        return {
+            'path': checkpoint_path,
+            'was_loaded': False,
+        }
+
+    with open(checkpoint_path, 'rb') as handle:
+        loaded = pickle.load(handle)
+
+    print('Loaded {}'.format(checkpoint_path), flush=True)
+    return {
+        'path': checkpoint_path,
+        'was_loaded': True,
+        'chr_groups': loaded['chr_groups'],
+        'fasta_dir': loaded['fasta_dir'],
+        'fasta_index': loaded['fasta_index'],
+        'indices_by_path': loaded['indices_by_path'],
+        'new_samples_path': loaded['new_samples_path'],
+        'sample_by_c_dir': loaded['sample_by_c_dir'],
+        'sorted_copy_dir': loaded['sorted_copy_dir'],
+        'start_chr_name': loaded['start_chr_name'],
+        'start_group': loaded['start_group'],
+        'c_dirs_by_group': loaded['c_dirs_by_group'],
+        'new_c_dir_details': loaded['new_c_dir_details'],
+        'orig_sj_group_path': loaded['orig_sj_group_path'],
+        'sj_group_index': loaded['sj_group_index'],
+        'sorted_chrs': loaded['sorted_chrs'],
+        'sorted_groups_by_chr': loaded['sorted_groups_by_chr'],
+        'target_per_thread': loaded['target_per_thread'],
+    }
+
+
+def get_end_time(max_minutes):
+    if not max_minutes:
+        return None
+
+    start_seconds = time.perf_counter()
+    max_seconds = max_minutes * 60
+    end_seconds = start_seconds + max_seconds
+    return end_seconds
+
+
+def is_over_time_limit(end_time):
+    if not end_time:
+        return False
+
+    current = time.perf_counter()
+    return current >= end_time
 
 
 def main():
     args = parse_args()
     split_espresso_s_output_for_c(args.orig_work_dir, args.new_base_dir,
                                   args.target_reads_per_c,
-                                  args.num_threads_per_c, args.genome_fasta)
+                                  args.num_threads_per_c, args.genome_fasta,
+                                  args.max_minutes)
+    print('Finished split_espresso_s_output_for_c.py', flush=True)
 
 
 if __name__ == '__main__':
